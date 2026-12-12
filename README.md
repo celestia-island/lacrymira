@@ -1,6 +1,4 @@
-<div align="center">
-  <img src="https://raw.githubusercontent.com/celestia-island/celestia-island.github.io/main/res/logos/lacrymira.webp" alt="lacrymira" width="180" />
-</div>
+<p align="center"><img src="https://raw.githubusercontent.com/celestia-island/celestia-island.github.io/main/res/logos/lacrymira.webp" alt="Lacrymira" width="180"/></p>
 
 <h1 align="center">Lacrymira</h1>
 
@@ -30,8 +28,6 @@
 
 ---
 
-## Overview
-
 Lacrymira is a typed ORM and data-access layer for Rust: one command surface
 (`Command` / `Reply`) over PostgreSQL and redb, designed to run both natively
 on the host and inside `wasm32-wasip2` components — the same binary shape for
@@ -42,10 +38,17 @@ project, where it serves as the shared data layer across several production
 services, but it is an ordinary published crate with no framework lock-in:
 bring your own tables, derive your entities, talk SQL.
 
-Named after [Lacrymira](https://arcaea.fandom.com/wiki/Lacrymira_(Ascendant_-_8th_Seeker))
-(Ascendant — 8th Seeker) from Arcaea Act II, the keeper of sculpted memories.
+## What ships
 
-## Design pillars
+| Crate | Role |
+|---|---|
+| `lacrymira` | Entity / Condition / Command / Reply / Error / TypedCondition / LockMode / InsertPolicy / IndexBuilder |
+| `lacrymira-macros` | `#[derive(Entity)]` — hygienic child module, Column enum, ActiveModel, TypedColumnOps |
+| `lacrymira-pg` | PostgreSQL driver (sqlx 0.9, pgvector, jiff-sqlx) + migration runner + index drift check |
+| `lacrymira-redb` | redb KV driver (runs natively and in WASI, zero tokio) |
+| `lacrymira-wasi` | wit world `celestia:lacrymira@0.1.0` + msgpack component bindings |
+
+## Features
 
 - **Hygienic macros** — `#[derive(Entity)]` generates a named child module
   (`mod users_entity`); zero namespace pollution. Nothing exists unless you
@@ -67,6 +70,20 @@ Named after [Lacrymira](https://arcaea.fandom.com/wiki/Lacrymira_(Ascendant_-_8t
   chrono requires an explicit feature flag.
 - **WASI-ready from day one** — core has zero tokio; redb runs natively inside
   components; drivers stay host-side behind a wit import.
+
+## Capability map
+
+| Capability | PostgreSQL | redb | TiKV (planned) |
+|---|---|---|---|
+| `find` + typed `filter` | ✅ | ⚠️ range only | ⚠️ range only |
+| Optimistic locking | ✅ | ❌ | ⬜ |
+| Pessimistic locking | ✅ `FOR UPDATE` family | ❌ | ❌ |
+| JSONB path queries | ✅ | ❌ | ❌ |
+| UUID auto-generate + retry | ✅ | ❌ | ❌ |
+| Composite / partial / covering indexes | ✅ `IndexBuilder` | ❌ | ❌ |
+| Vector search (pgvector) | ✅ | ❌ | ❌ |
+| Transactions | ✅ ACID | ✅ single-node | ⬜ Percolator |
+| Runs inside `wasm32-wasip2` | ❌ | ✅ | ❌ |
 
 ## Quick start
 
@@ -111,35 +128,11 @@ async fn main() -> Result<(), lacrymira::Error> {
 }
 ```
 
-## Crates
-
-| Crate | Role |
-|---|---|
-| `lacrymira` | Entity / Condition / Command / Reply / Error / TypedCondition / LockMode / InsertPolicy / IndexBuilder |
-| `lacrymira-macros` | `#[derive(Entity)]` — hygienic child module, Column enum, ActiveModel, TypedColumnOps |
-| `lacrymira-pg` | PostgreSQL driver (sqlx 0.9, pgvector, jiff-sqlx) + migration runner + index drift check |
-| `lacrymira-redb` | redb KV driver (runs natively and in WASI, zero tokio) |
-| `lacrymira-wasi` | wit world `celestia:lacrymira@0.1.0` + msgpack component bindings |
-
 ## Wire contract
 
 All `Command` / `Reply` types serialize via **msgpack** (rmp-serde). The wire
 format is frozen by contract tests: encode → decode → re-encode must produce
 byte-identical output. The wit world carries opaque `list<u8>` payloads.
-
-## Capability matrix
-
-| Capability | PostgreSQL | redb | TiKV (planned) |
-|---|---|---|---|
-| `find` + typed `filter` | ✅ | ⚠️ range only | ⚠️ range only |
-| Optimistic locking | ✅ | ❌ | ⬜ |
-| Pessimistic locking | ✅ `FOR UPDATE` family | ❌ | ❌ |
-| JSONB path queries | ✅ | ❌ | ❌ |
-| UUID auto-generate + retry | ✅ | ❌ | ❌ |
-| Composite / partial / covering indexes | ✅ `IndexBuilder` | ❌ | ❌ |
-| Vector search (pgvector) | ✅ | ❌ | ❌ |
-| Transactions | ✅ ACID | ✅ single-node | ⬜ Percolator |
-| Runs inside `wasm32-wasip2` | ❌ | ✅ | ❌ |
 
 ## Status
 
@@ -150,6 +143,9 @@ https://github.com/celestia-island/arcaea.celestia.world/pull/49)).
 
 Follow-up: full-family msgpack unification (tairitsu / hikari switching from
 `serde_json` to `rmp-serde`).
+
+Named after [Lacrymira](https://arcaea.fandom.com/wiki/Lacrymira_(Ascendant_-_8th_Seeker))
+(Ascendant — 8th Seeker) from Arcaea Act II, the keeper of sculpted memories.
 
 ## License
 
