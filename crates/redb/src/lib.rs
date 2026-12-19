@@ -108,12 +108,16 @@ impl RedbStore {
 
     /// The smallest byte string that sorts after every key beginning with
     /// `prefix`: `prefix` with its last byte incremented, carrying left past
-    /// `0xFF`. A prefix made only of `0xFF` has no successor.
+    /// `0xFF`, and **truncated there** — the bytes after the incremented one
+    /// are dropped, or the bound would be too high and would admit a namespace
+    /// whose name is ours with that incremented byte and more characters after
+    /// it. A prefix made only of `0xFF` has no successor.
     fn successor(prefix: &[u8]) -> Option<Vec<u8>> {
         let mut next = prefix.to_vec();
-        for byte in next.iter_mut().rev() {
-            if *byte != 0xFF {
-                *byte += 1;
+        for index in (0..next.len()).rev() {
+            if next[index] != 0xFF {
+                next[index] += 1;
+                next.truncate(index + 1);
                 return Some(next);
             }
         }
@@ -136,13 +140,19 @@ impl RedbStore {
         // The range is intersected with whatever bounds the caller asked for.
         // Before this, a scan with no `end` walked the whole table and sliced
         // a fixed `ns.len() + 1` bytes off every row it met, so a row from a
-        // shorter namespace was sliced past its end and one from a longer
-        // namespace was decoded from the wrong offset.
+        // namespace sharing our name minus its last byte was decoded from the
+        // wrong offset — as a decode error, or worse, as a plausible foreign
+        // value.
         let mut prefix = ns.as_bytes().to_vec();
         prefix.push(0xFF);
+        // `None` only for the empty namespace, whose prefix is the single
+        // byte `0xFF`: a `&str` never contains `0xFF`, so nothing else can
+        // start with it and every row in the range is still ours.
         let namespace_end = Self::successor(&prefix);
 
         let lo = match start {
+            // `ns_key` always begins with the prefix, so a caller's `start`
+            // can never reach below it into another namespace.
             Some(value) => Self::ns_key(ns, value),
             None => prefix.clone(),
         };
@@ -162,19 +172,14 @@ impl RedbStore {
             }
             let (k, v) = pair.map_err(map_redb)?;
             let raw = k.value();
-            // Stop at the first row outside the namespace: rows are ordered,
-            // so nothing after it can be ours either.
-            // A missing bound happens only for an all-0xFF namespace, whose keys
-            // cannot share a prefix with anything else; the strip below still
-            // checks every row.
+            // Rows are ordered, so the first row at or past the bound ends the
+            // namespace; nothing after it can be ours.
             if hi.as_ref().is_some_and(|hi| raw >= hi.as_slice()) {
                 break;
             }
             // Every row in the range begins with the prefix by construction —
-            // the lower bound *is* the prefix — so the bytes it added are
-            // exactly `prefix.len()` and there is nothing to verify. (A check
-            // here would be unreachable; one was tried and no test could make
-            // it fire, so it is not here pretending to be a guard.)
+            // the lower bound *is* the prefix, and the upper bound is its true
+            // successor — so the bytes it added are exactly `prefix.len()`.
             let stripped = &raw[prefix.len()..];
             let raw_key: Value =
                 rmp_serde::from_slice(stripped).map_err(|e| Error::Decode(e.to_string()))?;

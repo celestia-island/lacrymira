@@ -188,13 +188,16 @@ fn non_kv_command_rejected() {
 /// under other namespaces. The existing isolation test only exercises `Get`,
 /// and the existing scan test only ever scans a single-namespace database, so
 /// neither reaches this: the old scan had no upper bound and sliced a fixed
-/// `ns.len() + 1` bytes off every row it walked, so a row from a shorter
-/// namespace was sliced past its end and one from a longer namespace was
-/// decoded from the wrong offset.
+/// `ns.len() + 1` bytes off every row it walked, so a foreign row was decoded
+/// from the wrong offset.
+///
+/// Key order, for the fixture below (`ns ++ 0xFF ++ msgpack(key)`): the row
+/// for `kotama.annotationsX` sorts **before** ours because `X` (`0x58`) is
+/// below the `0xFF` separator, and `other` sorts **after** ours. Both are
+/// outside the namespace's range, on either side of it.
 ///
 /// MUT: scan-unbounded (walking from the start with no namespace end reaches
-/// the foreign rows); MUT: strip-without-check (slicing the prefix off without
-/// confirming it is ours).
+/// the rows after ours).
 #[test]
 fn scan_stays_inside_its_namespace_in_a_shared_database() {
     let s = store();
@@ -209,14 +212,10 @@ fn scan_stays_inside_its_namespace_in_a_shared_database() {
         .expect("set");
     };
 
-    // A shorter namespace sorts before ours; its key bytes are fewer than the
-    // prefix the old scan stripped, which is what panicked.
     put("other", "their-key", "from-other");
+    put("kotama.annotationsX", "c", "from-annotations-x");
     put("kotama.annotations", "a", "ours-a");
     put("kotama.annotations", "b", "ours-b");
-    // A longer namespace that extends ours sorts after it; without an upper
-    // bound the old scan walked into it and decoded from the wrong offset.
-    put("kotama.annotationsX", "c", "from-longer");
 
     let scan = |namespace: &str| {
         s.execute(&Command::Kv {
@@ -244,11 +243,17 @@ fn scan_stays_inside_its_namespace_in_a_shared_database() {
         other => panic!("expected Entries, got {other:?}"),
     }
 
-    // The shorter namespace is scanned on its own terms too.
-    match scan("other") {
-        Reply::Entries(entries) => assert_eq!(entries.len(), 1),
-        other => panic!("expected Entries, got {other:?}"),
-    }
+    // The neighbours are scanned on their own terms too.
+    assert_eq!(
+        scan("other").entries_len(),
+        Some(1),
+        "a namespace after ours sees only its own row"
+    );
+    assert_eq!(
+        scan("kotama.annotationsX").entries_len(),
+        Some(1),
+        "a namespace before ours sees only its own row"
+    );
 
     // Count goes through the same path and must agree with scan.
     let count = s
@@ -263,9 +268,68 @@ fn scan_stays_inside_its_namespace_in_a_shared_database() {
     assert_eq!(count, Reply::Affected(2));
 }
 
+/// The namespace's upper bound must be the **true** successor of its prefix.
+///
+/// A namespace whose name is ours with the last byte incremented and more
+/// characters after it sorts between our prefix and a bound that kept the
+/// `0xFF` separator. With such a loose bound the scan decoded that foreign
+/// row from the wrong offset — a decode error at best, a plausible foreign
+/// value at worst. The names here are chosen so the bound is what stands
+/// between the scan and the foreign row: `ba` begins with `b`, the byte after
+/// `a`, and is longer.
+///
+/// MUT: successor-keeps-separator (incrementing without truncating admits the
+/// foreign row: `scan` errors or returns it, and `count` reports two).
+#[test]
+fn the_namespace_bound_is_the_true_successor() {
+    let s = store();
+    let put = |namespace: &str, key: &str| {
+        s.execute(&Command::Kv {
+            namespace: namespace.into(),
+            op: KvOp::Set {
+                key: Value::Text(key.into()),
+                value: Value::I64(1),
+            },
+        })
+        .expect("set");
+    };
+    put("a", "key");
+    put("ba", "key");
+    put("ba-longer", "key");
+
+    let scan = s
+        .execute(&Command::Kv {
+            namespace: "a".into(),
+            op: KvOp::Scan {
+                start: None,
+                end: None,
+                limit: None,
+            },
+        })
+        .expect("scan must not reach the foreign rows");
+    assert_eq!(scan.entries_len(), Some(1), "only our row");
+
+    let count = s
+        .execute(&Command::Kv {
+            namespace: "a".into(),
+            op: KvOp::Count {
+                start: None,
+                end: None,
+            },
+        })
+        .expect("count must not reach the foreign rows");
+    assert_eq!(count, Reply::Affected(1));
+}
+
 /// A caller's bounds still apply on top of the namespace: a `start` past the
-/// last of this namespace's rows yields nothing rather than reaching into the
-/// next namespace, and an `end` inside it cuts the scan short.
+/// last of this namespace's rows yields nothing rather than reaching into a
+/// namespace that sorts after it, and an `end` inside it cuts the scan short.
+///
+/// The foreign namespace `o` sorts **after** `ns`, so it is the namespace end,
+/// not the lower bound, that keeps it out when `start` is past our rows.
+///
+/// MUT: no-namespace-end (dropping the upper bound lets a `start` past our
+/// rows return `o`'s).
 #[test]
 fn scan_bounds_intersect_with_the_namespace() {
     let s = store();
@@ -280,7 +344,7 @@ fn scan_bounds_intersect_with_the_namespace() {
         .unwrap();
     }
     s.execute(&Command::Kv {
-        namespace: "nsX".into(),
+        namespace: "o".into(),
         op: KvOp::Set {
             key: Value::Text("z".into()),
             value: Value::I64(1),
@@ -306,8 +370,49 @@ fn scan_bounds_intersect_with_the_namespace() {
         other => panic!("expected Entries, got {other:?}"),
     }
     // An end inside our namespace cuts the scan short as asked.
-    match keys_of(None, Some("b")) {
-        Reply::Entries(entries) => assert_eq!(entries.len(), 1),
-        other => panic!("expected Entries, got {other:?}"),
+    assert_eq!(keys_of(None, Some("b")).entries_len(), Some(1));
+}
+
+/// The empty namespace is the one case with no upper bound: its prefix is the
+/// single byte `0xFF`, which no other namespace's key can start with, since a
+/// `&str` never contains `0xFF`. Its scan is still confined to its own rows.
+#[test]
+fn the_empty_namespace_scans_only_its_own_rows() {
+    let s = store();
+    for (namespace, key) in [("", "mine-a"), ("", "mine-b"), ("A", "theirs")] {
+        s.execute(&Command::Kv {
+            namespace: namespace.into(),
+            op: KvOp::Set {
+                key: Value::Text(key.into()),
+                value: Value::I64(1),
+            },
+        })
+        .unwrap();
+    }
+
+    let scan = s
+        .execute(&Command::Kv {
+            namespace: String::new(),
+            op: KvOp::Scan {
+                start: None,
+                end: None,
+                limit: None,
+            },
+        })
+        .expect("scan");
+    assert_eq!(scan.entries_len(), Some(2));
+}
+
+/// Test helper: how many rows a scan reply carries.
+trait EntriesLen {
+    fn entries_len(&self) -> Option<usize>;
+}
+
+impl EntriesLen for Reply {
+    fn entries_len(&self) -> Option<usize> {
+        match self {
+            Reply::Entries(entries) => Some(entries.len()),
+            _ => None,
+        }
     }
 }
