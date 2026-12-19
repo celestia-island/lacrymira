@@ -157,9 +157,9 @@ impl RedbStore {
             None => prefix.clone(),
         };
         let hi: Option<Vec<u8>> = match (end, namespace_end) {
-            (Some(value), Some(limit)) => Some(Self::ns_key(ns, value).min(limit)),
+            (Some(value), Some(bound)) => Some(Self::ns_key(ns, value).min(bound)),
             (Some(value), None) => Some(Self::ns_key(ns, value)),
-            (None, limit) => limit,
+            (None, bound) => bound,
         };
 
         let mut entries = Vec::new();
