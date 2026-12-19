@@ -139,10 +139,11 @@ impl RedbStore {
         // `[prefix, successor(prefix))` holds exactly this namespace's rows.
         // The range is intersected with whatever bounds the caller asked for.
         // Before this, a scan with no `end` walked the whole table and sliced
-        // a fixed `ns.len() + 1` bytes off every row it met, so a row from a
-        // namespace sharing our name minus its last byte was decoded from the
-        // wrong offset — as a decode error, or worse, as a plausible foreign
-        // value.
+        // a fixed `ns.len() + 1` bytes off every row it met. A row from a
+        // namespace with a shorter name than ours panicked — the slice ran past
+        // the end of the key — and a row from one sharing our name minus its
+        // last byte was decoded from the wrong offset: a decode error, or
+        // worse, a plausible foreign value.
         let mut prefix = ns.as_bytes().to_vec();
         prefix.push(0xFF);
         // `None` only for the empty namespace, whose prefix is the single

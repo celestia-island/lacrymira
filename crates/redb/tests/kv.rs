@@ -188,8 +188,9 @@ fn non_kv_command_rejected() {
 /// under other namespaces. The existing isolation test only exercises `Get`,
 /// and the existing scan test only ever scans a single-namespace database, so
 /// neither reaches this: the old scan had no upper bound and sliced a fixed
-/// `ns.len() + 1` bytes off every row it walked, so a foreign row was decoded
-/// from the wrong offset.
+/// `ns.len() + 1` bytes off every row it walked. A shorter foreign namespace
+/// panicked (the slice ran past its key), and one sharing our name minus its
+/// last byte was decoded from the wrong offset.
 ///
 /// Key order, for the fixture below (`ns ++ 0xFF ++ msgpack(key)`): the row
 /// for `kotama.annotationsX` sorts **before** ours because `X` (`0x58`) is
