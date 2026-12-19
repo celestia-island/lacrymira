@@ -177,9 +177,10 @@ impl RedbStore {
             if hi.as_ref().is_some_and(|hi| raw >= hi.as_slice()) {
                 break;
             }
-            // Every row in the range begins with the prefix by construction —
-            // the lower bound *is* the prefix, and the upper bound is its true
-            // successor — so the bytes it added are exactly `prefix.len()`.
+            // Every row in the range begins with the prefix by construction: the
+            // lower bound is the prefix, or a `ns_key` that starts with it, and
+            // the upper bound is its true successor. So the bytes the namespace
+            // added are exactly `prefix.len()`.
             let stripped = &raw[prefix.len()..];
             let raw_key: Value =
                 rmp_serde::from_slice(stripped).map_err(|e| Error::Decode(e.to_string()))?;
