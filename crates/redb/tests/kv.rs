@@ -183,3 +183,131 @@ fn non_kv_command_rejected() {
     };
     assert!(s.execute(&cmd).is_err());
 }
+
+/// A scan must stay inside its namespace even when the database holds rows
+/// under other namespaces. The existing isolation test only exercises `Get`,
+/// and the existing scan test only ever scans a single-namespace database, so
+/// neither reaches this: the old scan had no upper bound and sliced a fixed
+/// `ns.len() + 1` bytes off every row it walked, so a row from a shorter
+/// namespace was sliced past its end and one from a longer namespace was
+/// decoded from the wrong offset.
+///
+/// MUT: scan-unbounded (walking from the start with no namespace end reaches
+/// the foreign rows); MUT: strip-without-check (slicing the prefix off without
+/// confirming it is ours).
+#[test]
+fn scan_stays_inside_its_namespace_in_a_shared_database() {
+    let s = store();
+    let put = |namespace: &str, key: &str, value: &str| {
+        s.execute(&Command::Kv {
+            namespace: namespace.into(),
+            op: KvOp::Set {
+                key: Value::Text(key.into()),
+                value: Value::Text(value.into()),
+            },
+        })
+        .expect("set");
+    };
+
+    // A shorter namespace sorts before ours; its key bytes are fewer than the
+    // prefix the old scan stripped, which is what panicked.
+    put("other", "their-key", "from-other");
+    put("kotama.annotations", "a", "ours-a");
+    put("kotama.annotations", "b", "ours-b");
+    // A longer namespace that extends ours sorts after it; without an upper
+    // bound the old scan walked into it and decoded from the wrong offset.
+    put("kotama.annotationsX", "c", "from-longer");
+
+    let scan = |namespace: &str| {
+        s.execute(&Command::Kv {
+            namespace: namespace.into(),
+            op: KvOp::Scan {
+                start: None,
+                end: None,
+                limit: None,
+            },
+        })
+        .expect("scan")
+    };
+
+    match scan("kotama.annotations") {
+        Reply::Entries(entries) => {
+            let keys: Vec<&str> = entries
+                .iter()
+                .map(|(k, _)| match k {
+                    Value::Text(text) => text.as_str(),
+                    other => panic!("expected a text key, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(keys, vec!["a", "b"], "only this namespace's rows");
+        }
+        other => panic!("expected Entries, got {other:?}"),
+    }
+
+    // The shorter namespace is scanned on its own terms too.
+    match scan("other") {
+        Reply::Entries(entries) => assert_eq!(entries.len(), 1),
+        other => panic!("expected Entries, got {other:?}"),
+    }
+
+    // Count goes through the same path and must agree with scan.
+    let count = s
+        .execute(&Command::Kv {
+            namespace: "kotama.annotations".into(),
+            op: KvOp::Count {
+                start: None,
+                end: None,
+            },
+        })
+        .expect("count");
+    assert_eq!(count, Reply::Affected(2));
+}
+
+/// A caller's bounds still apply on top of the namespace: a `start` past the
+/// last of this namespace's rows yields nothing rather than reaching into the
+/// next namespace, and an `end` inside it cuts the scan short.
+#[test]
+fn scan_bounds_intersect_with_the_namespace() {
+    let s = store();
+    for key in ["a", "b", "c"] {
+        s.execute(&Command::Kv {
+            namespace: "ns".into(),
+            op: KvOp::Set {
+                key: Value::Text(key.into()),
+                value: Value::I64(1),
+            },
+        })
+        .unwrap();
+    }
+    s.execute(&Command::Kv {
+        namespace: "nsX".into(),
+        op: KvOp::Set {
+            key: Value::Text("z".into()),
+            value: Value::I64(1),
+        },
+    })
+    .unwrap();
+
+    let keys_of = |start: Option<&str>, end: Option<&str>| {
+        s.execute(&Command::Kv {
+            namespace: "ns".into(),
+            op: KvOp::Scan {
+                start: start.map(|s| Value::Text(s.into())),
+                end: end.map(|s| Value::Text(s.into())),
+                limit: None,
+            },
+        })
+        .expect("scan")
+    };
+
+    // Starting after the last of our rows must not return the next namespace's.
+    match keys_of(Some("d"), None) {
+        Reply::Entries(entries) => assert!(entries.is_empty(), "got {entries:?}"),
+        other => panic!("expected Entries, got {other:?}"),
+    }
+    // An end inside our namespace cuts the scan short as asked.
+    match keys_of(None, Some("b")) {
+        Reply::Entries(entries) => assert_eq!(entries.len(), 1),
+        other => panic!("expected Entries, got {other:?}"),
+    }
+}
