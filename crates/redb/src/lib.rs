@@ -106,6 +106,24 @@ impl RedbStore {
         Ok(Reply::Affected(if removed { 1 } else { 0 }))
     }
 
+    /// The smallest byte string that sorts after every key beginning with
+    /// `prefix`: `prefix` with its last byte incremented, carrying left past
+    /// `0xFF`, and **truncated there** — the bytes after the incremented one
+    /// are dropped, or the bound would be too high and would admit a namespace
+    /// whose name is ours with that incremented byte and more characters after
+    /// it. A prefix made only of `0xFF` has no successor.
+    fn successor(prefix: &[u8]) -> Option<Vec<u8>> {
+        let mut next = prefix.to_vec();
+        for index in (0..next.len()).rev() {
+            if next[index] != 0xFF {
+                next[index] += 1;
+                next.truncate(index + 1);
+                return Some(next);
+            }
+        }
+        None
+    }
+
     fn scan(
         &self,
         ns: &str,
@@ -116,28 +134,57 @@ impl RedbStore {
         let txn = self.db.begin_read().map_err(map_redb)?;
         let table = txn.open_table(TABLE).map_err(map_redb)?;
 
-        let start_key = start.map(|v| Self::ns_key(ns, v));
-        let end_key = end.map(|v| Self::ns_key(ns, v));
+        // Every key of this namespace begins with `ns ++ 0xFF`, and no key of
+        // any other namespace does, so the half-open range
+        // `[prefix, successor(prefix))` holds exactly this namespace's rows.
+        // The range is intersected with whatever bounds the caller asked for.
+        // Before this, a scan with no `end` walked the whole table and sliced
+        // a fixed `ns.len() + 1` bytes off every row it met. A row from a
+        // namespace with a shorter name than ours panicked — the slice ran past
+        // the end of the key — and a row from one sharing our name minus its
+        // last byte was decoded from the wrong offset: a decode error, or
+        // worse, a plausible foreign value.
+        let mut prefix = ns.as_bytes().to_vec();
+        prefix.push(0xFF);
+        // `None` only for the empty namespace, whose prefix is the single
+        // byte `0xFF`: a `&str` never contains `0xFF`, so nothing else can
+        // start with it and every row in the range is still ours.
+        let namespace_end = Self::successor(&prefix);
+
+        let lo = match start {
+            // `ns_key` always begins with the prefix, so a caller's `start`
+            // can never reach below it into another namespace.
+            Some(value) => Self::ns_key(ns, value),
+            None => prefix.clone(),
+        };
+        let hi: Option<Vec<u8>> = match (end, namespace_end) {
+            (Some(value), Some(bound)) => Some(Self::ns_key(ns, value).min(bound)),
+            (Some(value), None) => Some(Self::ns_key(ns, value)),
+            (None, bound) => bound,
+        };
 
         let mut entries = Vec::new();
         let max = limit.unwrap_or(u64::MAX);
 
-        // Use redb's range scan
-        let range = match (&start_key, &end_key) {
-            (Some(s), Some(e)) => table.range(s.as_slice()..e.as_slice()),
-            (Some(s), None) => table.range(s.as_slice()..),
-            (None, Some(e)) => table.range(..e.as_slice()),
-            (None, None) => table.range::<&[u8]>(..),
-        };
-
-        for (count, pair) in range.map_err(map_redb)?.enumerate() {
-            let (k, v) = pair.map_err(map_redb)?;
+        let mut rows = table.range(lo.as_slice()..).map_err(map_redb)?;
+        for (count, pair) in rows.by_ref().enumerate() {
             if count as u64 >= max {
                 break;
             }
-            // Strip namespace prefix from key
-            let raw_key: Value = rmp_serde::from_slice(&k.value()[ns.len() + 1..])
-                .map_err(|e| Error::Decode(e.to_string()))?;
+            let (k, v) = pair.map_err(map_redb)?;
+            let raw = k.value();
+            // Rows are ordered, so the first row at or past the bound ends the
+            // namespace; nothing after it can be ours.
+            if hi.as_ref().is_some_and(|hi| raw >= hi.as_slice()) {
+                break;
+            }
+            // Every row in the range begins with the prefix by construction: the
+            // lower bound is the prefix, or a `ns_key` that starts with it, and
+            // the upper bound is its true successor. So the bytes the namespace
+            // added are exactly `prefix.len()`.
+            let stripped = &raw[prefix.len()..];
+            let raw_key: Value =
+                rmp_serde::from_slice(stripped).map_err(|e| Error::Decode(e.to_string()))?;
             let value: Value =
                 rmp_serde::from_slice(v.value()).map_err(|e| Error::Decode(e.to_string()))?;
             entries.push((raw_key, value));
@@ -145,7 +192,6 @@ impl RedbStore {
 
         Ok(Reply::Entries(entries))
     }
-
     fn count(&self, ns: &str, start: Option<&Value>, end: Option<&Value>) -> Result<Reply, Error> {
         let reply = self.scan(ns, start, end, None)?;
         match reply {
