@@ -377,6 +377,9 @@ fn scan_bounds_intersect_with_the_namespace() {
 /// The empty namespace is the one case with no upper bound: its prefix is the
 /// single byte `0xFF`, which no other namespace's key can start with, since a
 /// `&str` never contains `0xFF`. Its scan is still confined to its own rows.
+///
+/// MUT: empty-namespace-bounded (giving the empty namespace an upper bound
+/// anyway — `successor` returning `Some` for `[0xFF]` — drops its rows).
 #[test]
 fn the_empty_namespace_scans_only_its_own_rows() {
     let s = store();
