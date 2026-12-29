@@ -6,3 +6,13 @@ Cargo.lock
 # celestia-devtools: staged-on-demand shared justfile recipes (celestia-devtools init / just fetch)
 /.just/
 /celestia-devtools.just
+
+.DS_Store
+Thumbs.db
+*.bak
+*.orig
+*.rej
+*.swp
+*.log
+.env
+coverage/
